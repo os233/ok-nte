@@ -30,6 +30,7 @@ from src.ui.icons import task_icon
 ROUTE_DAILY = "节理环线"
 # 赛季换名不影响识别: 下方卡片即限时线, [前往] 按环线名 OCR 就近匹配。
 ROUTE_SPECIAL = "限时环线"
+DEFAULT_ROUTE = ROUTE_SPECIAL
 ROUTES = (ROUTE_DAILY, ROUTE_SPECIAL)
 LEGACY_SPECIAL_ROUTES = ("霜寒环线", "云巢环线", "特别路线")
 
@@ -462,12 +463,12 @@ def select_ticket_rows(boxes, x_min, x_max, station_total, frame_height: float =
 
 
 def normalize_route(value):
-    """配置值归一化: 兼容旧赛季名 (霜寒/云巢) 与旧配置名 -> 限时环线。"""
+    """保留有效路线，兼容旧限时环线名称，无有效值时使用默认路线。"""
     if value in LEGACY_SPECIAL_ROUTES:
         return ROUTE_SPECIAL
     if value in ROUTES:
         return value
-    return ROUTE_DAILY
+    return DEFAULT_ROUTE
 
 
 RE_NPC_NAME = re.compile(r"浮游小姐")
@@ -526,26 +527,27 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
         self.name = "轨外之境"
         self.icon = task_icon("ghost_train")
         # 不设 group_name, 让任务留在「手动」/On-demand 标签而不是「活动」分组。
-        self.description = "自动打轨外之境: 从最低未满星站开始, 自动套用预设编队并连续挑战"
+        self.description = "默认挑战限时环线，可从最低未满星站或指定站点开始，自动连打"
         self.instructions = (
-            "开始前请先完成准备: \n"
-            "1. 在轨外之境「预设编队」里提前存好队伍1-4 (游戏会记住)\n"
-            "2. 停留在大世界任意位置\n\n"
-            "任务自动流程: 探索指南-轨外之境 → 选择环线并传送 → 与幽灵号列车交互 → "
-            "按站点票星数选最低未满星站 → 准备页套用上行/下行预设队伍并核验头像 → "
-            "开始挑战 → 自动战斗 → 下一站继续套用同一预设\n\n"
-            "「从最低未满星站开始」打开时忽略起始站序, 从三颗星未满的第一站开始; "
-            "连打站数表示从该站起连续挑战多少站。\n"
-            "限时环线只在本次任务的首站套用预设队伍并核验。"
-            "后续站沿用游戏当前编队，不打开编队界面；若上下行有空位或无法确认齐全，"
-            "会提示并停止，不会直接开打。\n"
-            "「满星后自动领取奖励」打开时, 路线图出现满星奖励入口后会自动打开"
-            "累计奖励面板并逐项领取。\n"
-            "限时环线每 14 天重置并更换环线名 (如云巢环线), 需先通关全日路线解锁。"
+            "1. 选择路线\n"
+            "默认是「限时环线」，赛季更名后仍选这一项。尚未解锁时，请选「节理环线」"
+            "并先通关全日路线。运行前可停在大世界。\n\n"
+            "2. 选择起点和站数\n"
+            "开启「从最低未满星站开始」时，忽略起始站序，从第一个未满三星的站点开始。"
+            "关闭时从指定站序开始（1 为始发站）。「连打站数」不会超过路线剩余站数。\n\n"
+            "3. 准备限时环线队伍\n"
+            "在游戏的「预设编队」中先存好上下行两队，并在任务设置里选好编号。"
+            "脚本只在本次任务的第一站套用并核验预设；后续站不打开编队页，"
+            "上下行各 4 个角色都确认齐全后直接开始。有空位或无法确认时会提示并停止。\n\n"
+            "4. 清站与奖励\n"
+            "清站后，已有交互提示就直接交互；否则先做一轮后台转向搜索，"
+            "朝青色门标走，靠近后找浮游小姐去下一站。"
+            "多次找不到时，脚本会尝试退出当前站、从路线图选下一站。"
+            "开启「满星后自动领取奖励」后，路线满星时会尝试领取累计奖励。"
         )
         self.default_config.update(
             {
-                self.CONF_ROUTE: ROUTE_DAILY,
+                self.CONF_ROUTE: DEFAULT_ROUTE,
                 self.CONF_AUTO_START: True,
                 self.CONF_START_STATION: 1,
                 self.CONF_STATION_COUNT: 12,
@@ -582,7 +584,7 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
         )
         self.config_description.update(
             {
-                self.CONF_ROUTE: "节理环线 = 全日路线; 限时环线每赛季换名, 按卡片位置识别",
+                self.CONF_ROUTE: "默认限时环线；未解锁时请选择节理环线（全日路线）",
                 self.CONF_AUTO_START: "打开时忽略起始站序, 从最低未满星站开始打",
                 self.CONF_START_STATION: "关闭自动选站时从第几站开始 (1 = 始发站)",
                 self.CONF_STATION_COUNT: "从起始站开始连续挑战的站数 (12 = 打到最后一站)",
@@ -744,14 +746,14 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
 
     def _migrate_route_config(self):
         """把旧配置里的赛季名 (霜寒/云巢/特别路线) 落成「限时环线」。"""
-        raw = self.config.get(self.CONF_ROUTE, ROUTE_DAILY)
+        raw = self.config.get(self.CONF_ROUTE, DEFAULT_ROUTE)
         normalized = normalize_route(raw)
         if normalized != raw:
             self.config[self.CONF_ROUTE] = normalized # type: ignore
             self.log_info(f"路线配置 {raw} 迁移为 {normalized}")
 
     def resolve_route(self) -> str:
-        raw = self.config.get(self.CONF_ROUTE, ROUTE_DAILY)
+        raw = self.config.get(self.CONF_ROUTE, DEFAULT_ROUTE)
         route = normalize_route(raw)
         if route != raw:
             self.log_info(f"路线配置 {raw} 归一到 {route}")
