@@ -445,7 +445,6 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
     CONF_LOWER_TEAM = "下行线预设队伍"
     CONF_REAPPLY_PRESET = "每站重新套用预设编队"
     CONF_CLAIM_REWARD = "满星后自动领取奖励"
-    CONF_NPC_CAMERA_SWEEP = "找不到浮游小姐时环视（会占用前台）"
 
     TRIGGER_WALK_TIMEOUT = 12
     TRIGGER_SWEEP_ATTEMPTS = 6
@@ -456,12 +455,9 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
     NPC_MAX_SWEEPS = 2
     # 连续这么多次寻路都碰不到浮游小姐时, 改走路线图直选下一站
     NPC_SEEK_FAILURES_BEFORE_MAP = 4
-    # 其它寻路保持后台；清站后的 NPC 环视由单独的任务开关控制。
-    BACKGROUND_ONLY = True
-    # 环视用真实鼠标 (SendInput), 会短暂占用前台; 步长约 25-30°/步。
-    NPC_LOOK_TURN_X = 600
-    NPC_LOOK_STEPS = 12
-    # 每步转完等视角停稳再识别。
+    # 短移 + 中键重居中只改变观察方向，不保证固定角度或扫满一周。
+    NPC_LOOK_DIRECTIONS = ("a", "a", "d", "d")
+    NPC_LOOK_STEP_SECONDS = 0.18
     NPC_LOOK_SETTLE = 0.7
     STATION_MAX_SECONDS = 12 * 60
     COMBAT_MAX_TIME = 600
@@ -513,7 +509,6 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
                 self.CONF_LOWER_TEAM: 4,
                 self.CONF_REAPPLY_PRESET: False,
                 self.CONF_CLAIM_REWARD: False,
-                self.CONF_NPC_CAMERA_SWEEP: False,
             }
         )
         self.config_type.update(
@@ -541,7 +536,6 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
                 },
                 self.CONF_REAPPLY_PRESET: {},
                 self.CONF_CLAIM_REWARD: {},
-                self.CONF_NPC_CAMERA_SWEEP: {},
             }
         )
         self.config_description.update(
@@ -557,10 +551,6 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
                     "打开则每站都重新套用预设"
                 ),
                 self.CONF_CLAIM_REWARD: ("打开后满星时在路线图自动打开累计奖励面板并逐项领取"),
-                self.CONF_NPC_CAMERA_SWEEP: (
-                    "短步走位没有进展时停下来分段环视，找到目标即停。"
-                    "转镜头会短暂占用前台；关闭时找不到目标则改走路线图。"
-                ),
             }
         )
         # 注意: 任务构造时 self.config 尚未创建 (框架稍后 load_config), 旧赛季名
@@ -865,9 +855,6 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
             self.send_interac(handle_claim=False)
             if self.wait_until(panel_open, time_out=5, raise_if_not_found=False):
                 return
-            if not self.BACKGROUND_ONLY:
-                self.move_mouse_relative(self._scaled_dx(500), 0)
-                self.sleep(0.5)
         self.log_error("无法打开轨外之境路线图 (未找到列车交互点)", notify=True)
         raise RoundAbort("route panel")
 
@@ -1536,10 +1523,32 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
     def find_enemy_direction(self) -> str | None:
         return enemy_direction(self.frame)
 
+    def _tap_station_direction(self, key: str, seconds: float) -> bool:
+        """短按方向键，只发游戏窗口消息；停止任务时也要松键。"""
+        interaction = self.executor.interaction
+        key = self.validate_key(key)
+        self.executor.reset_scene()
+        if interaction.send_key_down(key, activate=False) is False:
+            return False
+        try:
+            self.sleep(seconds)
+        finally:
+            interaction.send_key_up(key)
+        return True
+
+    def middle_click(self, *args, **kwargs):
+        # 常规回中（包括 MovementMixin 的恢复路径）不用会移动真实鼠标的 click。
+        if args or kwargs.keys() - {"after_sleep"}:
+            return super().middle_click(*args, **kwargs)
+        self.executor.reset_scene()
+        posted = self.executor.interaction.middle_click_background()
+        if posted and (after_sleep := kwargs.get("after_sleep", 0)) > 0:
+            self.sleep(after_sleep)
+        return posted
+
     def _turn_to_enemy(self, key: str):
-        self.send_key(key, down_time=0.18)
-        self.middle_click()
-        self.sleep(0.3)
+        if self._tap_station_direction(key, self.NPC_LOOK_STEP_SECONDS):
+            self.middle_click(after_sleep=0.3)
 
     def target_enemy(self, wait=True, lv=True, turn=False):
         if wait and turn and self.is_in_team() and not self.has_health_bar() and not self.find_lv():
@@ -1681,7 +1690,7 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
         )
 
     def walk_to_trigger(self) -> bool:
-        """走向波次触发点: 优先追踪青色导航标记, 无标记时相机扫掠直走。
+        """走向波次触发点: 优先追踪青色导航标记, 无标记时重居中后直走。
 
         遇敌、恢复导航、回路线图或出现 NPC 对话时交回站点循环。
         """
@@ -1722,9 +1731,6 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
                     self.send_key_up("w")
             if self.in_combat() or self.is_route_panel_open():
                 return True
-            if not self.BACKGROUND_ONLY:
-                # 相机扫掠: 每次向右小步转, 等稳定后再进下一轮识别
-                self.move_mouse_relative(self._scaled_dx(500), 0)
             self.sleep(self.NPC_LOOK_SETTLE)
         return False
 
@@ -1748,8 +1754,7 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
         return nxt, end
 
     def seek_npc_interact(self) -> bool:
-        """短步靠近浮游小姐；无进展时停止走位，可选原地环视。"""
-        allow_sweep = self.config.get(self.CONF_NPC_CAMERA_SWEEP, False)
+        """短步靠近浮游小姐；无进展时用后台短移和中键回中探测。"""
         last_target = None
         last_direction = None
         stalled_steps = 0
@@ -1801,25 +1806,24 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
                         direction, _ = self._calc_walk_direction(
                             target, last_direction, 0.05, 0.10 if kind == "door" else 0.07, False
                         )
-                        self.send_key_down(direction)
-                        try:
-                            self.sleep(self.NPC_APPROACH_STEP_SECONDS)
-                        finally:
-                            self.send_key_up(direction)
+                        if not self._tap_station_direction(direction, self.NPC_APPROACH_STEP_SECONDS):
+                            return False
                         self.next_frame()
                         last_target = (kind, x, y)
                         last_direction = direction
                         continue
 
-            # 丢标、卡住或 F 未打开对话：先停，再决定是否转镜头。
-            if not allow_sweep or sweeps >= self.NPC_MAX_SWEEPS:
+            # 丢标、卡住或 F 未打开对话：有限次后台探测，失败交回路线图兜底。
+            if sweeps >= self.NPC_MAX_SWEEPS:
                 return False
             sweeps += 1
-            self.log_info("浮游小姐寻路未推进，停下环视")
-            for _ in range(self.NPC_LOOK_STEPS):
+            self.log_info("浮游小姐寻路未推进，短移重居中搜索")
+            for direction in self.NPC_LOOK_DIRECTIONS:
                 self.executor.check_enabled(check_pause=False)
-                self.move_mouse_relative(self._scaled_dx(self.NPC_LOOK_TURN_X), 0)
-                self.sleep(self.NPC_LOOK_SETTLE)
+                if not self._tap_station_direction(direction, self.NPC_LOOK_STEP_SECONDS):
+                    return False
+                if not self.middle_click(after_sleep=self.NPC_LOOK_SETTLE):
+                    return False
                 self.next_frame()
                 if next_ui_open():
                     return False
@@ -1929,12 +1933,6 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
         except Exception as e:
             self.log_warning(f"路线图兜底推进失败: {e}")
             return False
-
-    def _scaled_dx(self, px: int) -> int:
-        width = self.width
-        if isinstance(width, (int, float)) and width > 0:
-            return round(px * width / 1920)
-        return int(px)
 
     def _esc_quit_station(self) -> bool:
         """ESC 退出站点并清理可能残留的路线图/准备页面板."""
