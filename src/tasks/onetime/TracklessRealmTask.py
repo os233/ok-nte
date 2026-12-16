@@ -79,7 +79,8 @@ BUFF_POPUP_BOX = (0.380, 0.790, 0.620, 0.880)
 NPC_SEEK_BOX = (0.060, 0.100, 0.940, 0.830)
 NAV_MARKER_BOX = (0.098, 0.104, 0.896, 0.894)
 # 左上角是小地图, 排除掉避免把地图上的同类图标当成世界标记
-DOOR_SCAN_BOX = (0.16, 0.10, 0.98, 0.92)
+DOOR_SCAN_BOX = (0.06, 0.10, 0.98, 0.92)
+LEFT_DOOR_SCAN_BOX = (0.025, 0.20, 0.22, 0.92)
 ESC_QUIT_BOX = (0.660, 0.530, 0.860, 0.670)
 CONFIRM_OK_BOX = (0.450, 0.600, 0.760, 0.880)
 RECORD_CONFIRM_OK_BOX = (0.530, 0.735, 0.645, 0.855)  # 覆盖记录弹窗右侧「确认」
@@ -1676,10 +1677,18 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
         walk_to_box 靠 A/D 横移 + W/S 走位对齐, 不转视角, 因此跟随该标记
         不会抢前台; 名字标牌要 15m 内才渲染, 远距离只能靠它定位浮游小姐。
         """
-        return self.find_one(
+        door = self.find_one(
             Labels.trackless_station_door,
             box=self.box_of_screen(*DOOR_SCAN_BOX, name="station_door"),
             threshold=0.72,
+        )
+        if door is not None:
+            return door
+        # 左侧实机画面里，旧样本带的环境背景会拉低匹配分数。
+        return self.find_one(
+            Labels.trackless_station_door_left,
+            box=self.box_of_screen(*LEFT_DOOR_SCAN_BOX, name="station_door_left"),
+            threshold=0.78,
         )
 
     def find_nav_marker(self):
