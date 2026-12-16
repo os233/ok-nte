@@ -1260,12 +1260,56 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
         y = FORMATION_AVATAR_Y[line]
         return [avatar_histogram(self._avatar_crop(x, y)) for x in FORMATION_AVATAR_X]
 
+    def _read_formation_without_hover(self, read, line: str, preset_y: float | None = None):
+        """首站取样时，如果鼠标压着待比对的头像，暂移到顶部空白处（不点击）。"""
+        from win32api import GetCursorPos
+        from src.interaction.NTEInteraction import NTEInteraction
+
+        interaction = self.executor.interaction
+
+        def read_fresh():
+            self.next_frame()
+            return read()
+
+        if not isinstance(interaction, NTEInteraction):
+            return read_fresh()
+        cursor_x, cursor_y = GetCursorPos()
+        origin_x, origin_y = interaction.capture.get_abs_cords(0, 0)
+        x = (cursor_x - origin_x) * 1920 / self.width
+        y = (cursor_y - origin_y) * 1080 / self.height
+
+        def over_row(xs, row_y):
+            return abs(y - row_y) <= FORMATION_SLOT_RADIUS and any(
+                abs(x - center) <= FORMATION_SLOT_RADIUS for center in xs
+            )
+
+        if not (
+            over_row(FORMATION_AVATAR_X, FORMATION_AVATAR_Y[line])
+            or (preset_y is not None and over_row(PRESET_AVATAR_X, preset_y))
+        ):
+            return read_fresh()
+
+        def park_and_read():
+            park = interaction.capture.get_abs_cords(
+                round(self.width * 0.5), round(self.height * 0.035)
+            )
+            interaction._cursor_sync.set_cursor_pos(park)
+            self.sleep(0.18)
+            return read_fresh()
+
+        return self.operate(park_and_read, restore_cursor=True)
+
     def verify_formation(self, line: str, team: int, avatar_y: float | None = None):
-        """右侧编队四个头像 vs 预设队伍四个头像, 逐位比颜色直方图。"""
-        return compare_avatar_series(
-            self.read_preset_avatar_hists(team, avatar_y=avatar_y),
-            self.read_formation_avatar_hists(line),
-        )
+        """逐位比对头像，成功时保留同一干净帧的预设基准。"""
+        def compare():
+            baseline = self.read_preset_avatar_hists(team, avatar_y=avatar_y)
+            matched, scores = compare_avatar_series(baseline, self.read_formation_avatar_hists(line))
+            if matched:
+                self._preset_baselines[(line, team)] = baseline
+            return matched, scores
+
+        preset_y = PRESET_AVATAR_Y[team] if avatar_y is None else avatar_y
+        return self._read_formation_without_hover(compare, line, preset_y)
 
     def scan_preset_team_rows(self) -> dict[int, float]:
         """OCR 左侧预设编队标题, 返回当前可见各队头像中心在 1080p 坐标系下的 Y。"""
@@ -1331,7 +1375,6 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
                 break
         if matched:
             self.log_info(f"{line} 已套用预设队伍{team} (头像相似度 {scores})")
-            self._remember_preset_baseline(line, team, avatar_y=avatar_y_1080)
         else:
             self.log_error(f"{line} 套用预设队伍{team}后头像核验不一致: {scores}", notify=True)
         return matched
@@ -1339,17 +1382,8 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
     def _preset_baseline(self, line: str, team: int):
         return getattr(self, "_preset_baselines", {}).get((line, team))
 
-    def _remember_preset_baseline(
-        self, line: str, team: int, avatar_y: float | None = None
-    ) -> None:
-        if not hasattr(self, "_preset_baselines"):
-            self._preset_baselines = {}
-        self._preset_baselines[(line, team)] = self.read_preset_avatar_hists(
-            team, avatar_y=avatar_y
-        )
-
     def verify_persisted_line(self, line: str, team: int) -> bool:
-        """关掉编队界面后以准备页真实编队对照预设基准, 并刷新沿用缓存。"""
+        """关掉编队界面后，以准备页真实编队对照首站的预设基准。"""
         baseline = self._preset_baseline(line, team)
         if baseline is None:
             self.log_error(f"{line} 缺少预设队伍{team}的头像基准", notify=True)
@@ -1357,7 +1391,9 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
         matched, scores = False, []
         for _ in range(self.FORMATION_CHECKS):
             matched, scores = compare_avatar_series(
-                baseline, self.read_formation_avatar_hists(line)
+                baseline, self._read_formation_without_hover(
+                    lambda: self.read_formation_avatar_hists(line), line
+                )
             )
             if matched:
                 break
