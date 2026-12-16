@@ -649,6 +649,7 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
                     self.run_station(route, station, first=(idx == 0))
                     completed.append(station)
                     self.add_success()
+                    self._scan_after_station_clear()
                     if not last:
                         if not self.advance_station(route, station + 1):
                             # NPC 对话判定行程应结束 (无[去下一站]): 提前收尾,
@@ -1820,6 +1821,47 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
             x_threshold=0.10,
         )
 
+    def _sweep_station_view(self, should_stop, directions) -> bool:
+        """用后台方向键和中键做一轮有限扫描，不动真实鼠标。"""
+        for direction in directions:
+            self.executor.check_enabled(check_pause=False)
+            if not self._tap_station_direction(direction, self.NPC_LOOK_STEP_SECONDS):
+                return False
+            if not self.middle_click(after_sleep=self.NPC_LOOK_SETTLE):
+                return False
+            self.next_frame()
+            if should_stop():
+                return True
+        return False
+
+    def _scan_after_station_clear(self):
+        """每站清完先扫一次；已能交互或已打开界面时不额外走位。"""
+        def interaction_ready():
+            return (
+                self.is_prep_open()
+                or self.is_route_panel_open()
+                or self.read_npc_dialog() != (None, None)
+                or bool(self.find_interac())
+            )
+
+        self.executor.check_enabled(check_pause=False)
+        self.next_frame()
+        if interaction_ready():
+            return
+        door = self.find_station_door()
+        directions = self.NPC_LOOK_DIRECTIONS
+        if door is not None and door.center()[0] > self.width * 0.5:
+            directions = ("d", "d", "a", "a")
+        self.log_info("清站后短移重居中，先扫描一次下一站门标")
+        self._sweep_station_view(
+            lambda: (
+                interaction_ready()
+                or self.find_station_door() is not None
+                or self.find_station_npc() is not None
+            ),
+            directions,
+        )
+
     def seek_npc_interact(self) -> bool:
         """短步靠近浮游小姐；无进展时用后台短移和中键回中探测。"""
         last_target = None
@@ -1895,21 +1937,20 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
                 return False
             sweeps += 1
             self.log_info("浮游小姐寻路未推进，短移重居中搜索")
-            for direction in self.NPC_LOOK_DIRECTIONS:
-                self.executor.check_enabled(check_pause=False)
-                if not self._tap_station_direction(direction, self.NPC_LOOK_STEP_SECONDS):
-                    return False
-                if not self.middle_click(after_sleep=self.NPC_LOOK_SETTLE):
-                    return False
-                self.next_frame()
-                if next_ui_open():
-                    return False
-                if dialog_open():
-                    return True
-                if self.find_interac() or find_target()[1] is not None:
-                    break
-            else:
+            if not self._sweep_station_view(
+                lambda: (
+                    next_ui_open()
+                    or dialog_open()
+                    or self.find_interac()
+                    or find_target()[1] is not None
+                ),
+                self.NPC_LOOK_DIRECTIONS,
+            ):
                 return False
+            if next_ui_open():
+                return False
+            if dialog_open():
+                return True
 
             last_target = None
             last_direction = None
