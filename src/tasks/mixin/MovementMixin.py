@@ -15,8 +15,7 @@ class MovementMixin(BaseTask):
     clock = clock
 
     def walk_to_box(
-        self, find_function, time_out=30, end_condition=None, y_offset=0.05, x_threshold=0.07,
-        *, bounded_tracking=False
+        self, find_function, time_out=30, end_condition=None, y_offset=0.05, x_threshold=0.07
     ):
         if not find_function:
             return False
@@ -34,7 +33,6 @@ class MovementMixin(BaseTask):
             end_condition=end_condition,
             y_offset=y_offset,
             x_threshold=x_threshold,
-            bounded_tracking=bounded_tracking,
         )
 
     def rotate_and_find(self, find, interrupt, count=4, recenter_delay=0.3):
@@ -104,8 +102,7 @@ class MovementMixin(BaseTask):
         return len(lateral_change_times) >= LATERAL_DIRECTION_CHANGE_LIMIT
 
     def _walk_to_box_loop(
-        self, find_function, time_out=30, end_condition=None, y_offset=0.05, x_threshold=0.07,
-        *, bounded_tracking=False
+        self, find_function, time_out=30, end_condition=None, y_offset=0.05, x_threshold=0.07
     ):
         last_direction = None
         timer = self.clock.timer(timeout=time_out)
@@ -123,9 +120,6 @@ class MovementMixin(BaseTask):
                         logger.info(f"_walk_to_box_loop ended {ended}")
                         break
                 target = self._resolve_target(find_function())
-                if bounded_tracking and (not target or timer.expired()):
-                    # 不沿用旧方向，也不在此处延长限时或接管搜寻。
-                    break
                 if target:
                     last_target = target
                     target_lost_timer = None
@@ -163,7 +157,7 @@ class MovementMixin(BaseTask):
                     last_target, last_direction, y_offset, x_threshold, centered
                 )
                 if next_direction != last_direction:
-                    if not bounded_tracking and self._has_frequent_lateral_direction(
+                    if self._has_frequent_lateral_direction(
                         next_direction,
                         lateral_change_times,
                         self.clock.now(),

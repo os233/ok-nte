@@ -454,6 +454,7 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
     NPC_SEEK_ATTEMPTS = 12
     NPC_APPROACH_STEP_SECONDS = 0.35
     NPC_DOOR_TRACK_SECONDS = 0.8
+    NPC_DOOR_TRACK_STEP_SECONDS = 0.12
     NPC_STALLED_STEPS = 2
     NPC_MAX_SWEEPS = 2
     # 连续这么多次寻路都碰不到浮游小姐时, 改走路线图直选下一站
@@ -1764,6 +1765,24 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
             return None, None
         return nxt, end
 
+    def _track_station_door(self, should_stop):
+        """只在轨外之境短时间逐帧追门标，丢标即停止发键。"""
+        timer = self.clock.timer(timeout=self.NPC_DOOR_TRACK_SECONDS)
+        last_direction = None
+        while not timer.expired():
+            self.executor.check_enabled(check_pause=False)
+            self.next_frame()
+            if should_stop():
+                return
+            door = self.find_station_door()
+            if door is None or timer.expired():
+                return
+            direction, _ = self._calc_walk_direction(door, last_direction, 0.05, 0.10, False)
+            seconds = min(self.NPC_DOOR_TRACK_STEP_SECONDS, timer.remaining())
+            if seconds <= 0 or not self._tap_station_direction(direction, seconds):
+                return
+            last_direction = direction
+
     def seek_npc_interact(self) -> bool:
         """短步靠近浮游小姐；无进展时用后台短移和中键回中探测。"""
         last_target = None
@@ -1815,15 +1834,8 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
                         stalled_steps = 0
                     if stalled_steps < self.NPC_STALLED_STEPS:
                         if kind == "door":
-                            # 和波次圆环共用逐帧跟踪；只追一小段，丢标就交回找人流程。
-                            self.walk_to_box(
-                                self.find_station_door,
-                                time_out=self.NPC_DOOR_TRACK_SECONDS,
-                                end_condition=lambda: (
-                                    next_ui_open() or self.find_interac() or dialog_open()
-                                ),
-                                x_threshold=0.10,
-                                bounded_tracking=True,
+                            self._track_station_door(
+                                lambda: next_ui_open() or self.find_interac() or dialog_open()
                             )
                             direction = None
                         else:
