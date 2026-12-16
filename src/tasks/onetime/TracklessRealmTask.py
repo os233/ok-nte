@@ -82,6 +82,7 @@ NAV_MARKER_BOX = (0.098, 0.104, 0.896, 0.894)
 DOOR_SCAN_BOX = (0.16, 0.10, 0.98, 0.92)
 ESC_QUIT_BOX = (0.660, 0.530, 0.860, 0.670)
 CONFIRM_OK_BOX = (0.450, 0.600, 0.760, 0.880)
+RECORD_CONFIRM_OK_BOX = (0.530, 0.735, 0.645, 0.855)  # 覆盖记录弹窗右侧「确认」
 
 # 固定点 (相对屏幕比例)
 BLANK_CLICK_POS = (154 / 1920, 1004 / 1080)  # buff 弹窗 "点击空白区域关闭" 的空白角落
@@ -2029,10 +2030,11 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
             self._confirm_dialog_stuck = 0
             return False
         self._confirm_dialog_stuck += 1
-        ok = self.find_confirm(self.box_of_screen(*CONFIRM_OK_BOX, name="confirm_ok"))
+        confirm_box = self.box_of_screen(*RECORD_CONFIRM_OK_BOX, name="record_confirm_ok")
+        ok = self.find_confirm(confirm_box)
         if ok is None:
             found_ok = self.ocr(
-                box=self.box_of_screen(*CONFIRM_OK_BOX, name="confirm_ok"),
+                box=confirm_box,
                 match=re.compile(r"确\s*认"),
             )
             ok = found_ok[0] if found_ok else None
