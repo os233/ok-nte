@@ -103,6 +103,7 @@ class Labels(str, Enum):
     teleport = 'teleport'
     trackless_enemy_indicator = 'trackless_enemy_indicator'
     trackless_nav_marker = 'trackless_nav_marker'
+    trackless_record_confirm = 'trackless_record_confirm'
     trackless_reward_entry = 'trackless_reward_entry'
     trackless_station_door = 'trackless_station_door'
     treasure = 'treasure'
