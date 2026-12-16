@@ -101,6 +101,45 @@ class TestMovementMixin(unittest.TestCase):
         self.assertEqual(task.searches, [])
         self.assertEqual(task.held_keys, set())
 
+    def test_bounded_tracking_releases_key_immediately_when_target_is_lost(self):
+        task = self._walker()
+        target = SimpleNamespace(center=lambda: (500, 300))
+        self.assertFalse(
+            task._walk_to_box_loop(
+                lambda: target if task.elapsed < 0.5 else None,
+                time_out=3,
+                end_condition=lambda: False,
+                bounded_tracking=True,
+            )
+        )
+        self.assertLess(task.elapsed, 0.6)
+        self.assertEqual(task.key_events, [("down", "w"), ("up", "w")])
+        self.assertEqual(task.searches, [])
+
+    def test_bounded_tracking_switches_directions_without_recentering(self):
+        task = self._walker()
+        frames = iter((100, 900, 100, 900, 100, 900))
+
+        def find():
+            x = next(frames)
+            return SimpleNamespace(center=lambda: (x, 300))
+
+        with patch.object(task, "middle_click") as recenter:
+            self.assertFalse(
+                task._walk_to_box_loop(
+                    find,
+                    time_out=1.25,
+                    end_condition=lambda: False,
+                    bounded_tracking=True,
+                )
+            )
+        self.assertEqual(
+            [key for action, key in task.key_events if action == "down"],
+            ["a", "d", "a", "d"],
+        )
+        recenter.assert_not_called()
+        self.assertFalse(task.held_keys)
+
     def test_target_lost_for_one_second_stops_and_searches_before_resuming(self):
         task = self._walker()
         initial = SimpleNamespace(center=lambda: (500, 300))

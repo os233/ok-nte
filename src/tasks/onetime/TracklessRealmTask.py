@@ -453,6 +453,7 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
     CLEARED_IDLE_CHECKS = 4
     NPC_SEEK_ATTEMPTS = 12
     NPC_APPROACH_STEP_SECONDS = 0.35
+    NPC_DOOR_TRACK_SECONDS = 0.8
     NPC_STALLED_STEPS = 2
     NPC_MAX_SWEEPS = 2
     # 连续这么多次寻路都碰不到浮游小姐时, 改走路线图直选下一站
@@ -1813,11 +1814,26 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
                     else:
                         stalled_steps = 0
                     if stalled_steps < self.NPC_STALLED_STEPS:
-                        direction, _ = self._calc_walk_direction(
-                            target, last_direction, 0.05, 0.10 if kind == "door" else 0.07, False
-                        )
-                        if not self._tap_station_direction(direction, self.NPC_APPROACH_STEP_SECONDS):
-                            return False
+                        if kind == "door":
+                            # 和波次圆环共用逐帧跟踪；只追一小段，丢标就交回找人流程。
+                            self.walk_to_box(
+                                self.find_station_door,
+                                time_out=self.NPC_DOOR_TRACK_SECONDS,
+                                end_condition=lambda: (
+                                    next_ui_open() or self.find_interac() or dialog_open()
+                                ),
+                                x_threshold=0.10,
+                                bounded_tracking=True,
+                            )
+                            direction = None
+                        else:
+                            direction, _ = self._calc_walk_direction(
+                                target, last_direction, 0.05, 0.07, False
+                            )
+                            if not self._tap_station_direction(
+                                direction, self.NPC_APPROACH_STEP_SECONDS
+                            ):
+                                return False
                         self.next_frame()
                         last_target = (kind, x, y)
                         last_direction = direction
