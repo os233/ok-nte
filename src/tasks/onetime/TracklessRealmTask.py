@@ -445,16 +445,18 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
     CONF_LOWER_TEAM = "下行线预设队伍"
     CONF_REAPPLY_PRESET = "每站重新套用预设编队"
     CONF_CLAIM_REWARD = "满星后自动领取奖励"
+    CONF_NPC_CAMERA_SWEEP = "找不到浮游小姐时环视（会占用前台）"
 
     TRIGGER_WALK_TIMEOUT = 12
     TRIGGER_SWEEP_ATTEMPTS = 6
     CLEARED_IDLE_CHECKS = 4
     NPC_SEEK_ATTEMPTS = 12
+    NPC_APPROACH_STEP_SECONDS = 0.35
+    NPC_STALLED_STEPS = 2
+    NPC_MAX_SWEEPS = 2
     # 连续这么多次寻路都碰不到浮游小姐时, 改走路线图直选下一站
     NPC_SEEK_FAILURES_BEFORE_MAP = 4
-    # 纯后台模式: 不调用 move_mouse_relative (SendInput 真实鼠标 + 抢前台)。
-    # 需要转视角观察的场景改为直走或路线图兜底, 代价是视野背面的目标
-    # 只能靠退出站点重选, 换取任务全程不打断用户前台操作。
+    # 其它寻路保持后台；清站后的 NPC 环视由单独的任务开关控制。
     BACKGROUND_ONLY = True
     # 环视用真实鼠标 (SendInput), 会短暂占用前台; 步长约 25-30°/步。
     NPC_LOOK_TURN_X = 600
@@ -511,6 +513,7 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
                 self.CONF_LOWER_TEAM: 4,
                 self.CONF_REAPPLY_PRESET: False,
                 self.CONF_CLAIM_REWARD: False,
+                self.CONF_NPC_CAMERA_SWEEP: False,
             }
         )
         self.config_type.update(
@@ -538,6 +541,7 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
                 },
                 self.CONF_REAPPLY_PRESET: {},
                 self.CONF_CLAIM_REWARD: {},
+                self.CONF_NPC_CAMERA_SWEEP: {},
             }
         )
         self.config_description.update(
@@ -553,6 +557,10 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
                     "打开则每站都重新套用预设"
                 ),
                 self.CONF_CLAIM_REWARD: ("打开后满星时在路线图自动打开累计奖励面板并逐项领取"),
+                self.CONF_NPC_CAMERA_SWEEP: (
+                    "短步走位没有进展时停下来分段环视，找到目标即停。"
+                    "转镜头会短暂占用前台；关闭时找不到目标则改走路线图。"
+                ),
             }
         )
         # 注意: 任务构造时 self.config 尚未创建 (框架稍后 load_config), 旧赛季名
@@ -1740,85 +1748,91 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
         return nxt, end
 
     def seek_npc_interact(self) -> bool:
-        """走向站内浮游小姐并按 F, 直到出现对话选项。
+        """短步靠近浮游小姐；无进展时停止走位，可选原地环视。"""
+        allow_sweep = self.config.get(self.CONF_NPC_CAMERA_SWEEP, False)
+        last_target = None
+        last_direction = None
+        stalled_steps = 0
+        sweeps = 0
 
-        优先级: 名字标牌 (15m 内) → 「下一站」门标记 (远处可见, 后台走位)
-        → 小步环视。前两者用 walk_to_box 靠 A/D + W/S 对齐, 不转视角;
-        只有视野内完全没有标记时才用真实鼠标环视 (会短暂占用前台)。
-        """
-        nxt, end = self.read_npc_dialog()
-        if nxt is not None or end is not None:
-            return True
+        def next_ui_open():
+            return self.is_prep_open() or self.is_route_panel_open()
 
-        def reached():
-            return bool(self.find_interac()) or self.read_npc_dialog()[0] is not None
+        def dialog_open():
+            return self.read_npc_dialog() != (None, None)
 
-        for attempt in range(self.NPC_SEEK_ATTEMPTS):
-            # 纯后台模式下一轮可能只有几次 OCR, 不走 sleep; 停止检查放这里,
-            # 保证用户停止后不再继续识别。
+        def find_target():
+            npc = self.find_station_npc()
+            if npc is not None:
+                return "npc", npc
+            return "door", self.find_station_door()
+
+        for _ in range(self.NPC_SEEK_ATTEMPTS):
             self.executor.check_enabled(check_pause=False)
-            # 准备页/路线图出现说明目标已达成, 立即让出检测机会, 避免持续走位阻塞主循环.
-            if self.is_prep_open() or self.is_route_panel_open():
+            if next_ui_open():
                 return False
-            if self.read_npc_dialog()[0] is not None:
+            if dialog_open():
                 return True
-            if self.find_station_npc() is not None:
-                self.walk_to_box(
-                    self.find_station_npc,
-                    time_out=4,
-                    end_condition=reached,
-                )
-            elif self.find_station_door() is not None:
-                self.walk_to_box(
-                    self.find_station_door,
-                    time_out=4,
-                    end_condition=reached,
-                    x_threshold=0.10,
-                )
-            else:
-                if self.BACKGROUND_ONLY:
-                    # 纯后台: 转视角会抢前台, 视野内没有标记就直接交给路线图兜底。
-                    return False
-                # 兜底: 小步环视一周再挪步。每步转向后先等画面停稳, 再识别
-                # 名字标牌/门标记/交互提示, 一旦看到就走过去, 不再继续转。
-                for _ in range(self.NPC_LOOK_STEPS):
-                    if reached():
-                        break
-                    if self.find_station_npc() is not None or self.find_station_door() is not None:
-                        break
-                    self.move_mouse_relative(self._scaled_dx(self.NPC_LOOK_TURN_X), 0)
-                    self.sleep(self.NPC_LOOK_SETTLE)
-                if not reached():
-                    if self.find_station_npc() is not None:
-                        self.walk_to_box(
-                            self.find_station_npc,
-                            time_out=4,
-                            end_condition=reached,
-                        )
-                    elif self.find_station_door() is not None:
-                        self.walk_to_box(
-                            self.find_station_door,
-                            time_out=4,
-                            end_condition=reached,
-                            x_threshold=0.10,
-                        )
-                if not reached():
-                    self.send_key_down("w")
-                    try:
-                        self.wait_until(reached, time_out=2.0, raise_if_not_found=False)
-                    finally:
-                        self.send_key_up("w")
-            if reached():
+
+            if self.find_interac():
                 self.send_interac(handle_claim=False)
-                # F 生效后对话面板淡入可能晚于固定等待; 等到对话或超时才换方向,
-                # 避免「已触发交互却继续环视走位」把 NPC 甩在身后。
                 if self.wait_until(
-                    lambda: self.read_npc_dialog() != (None, None),
+                    lambda: next_ui_open() or dialog_open(),
                     time_out=3.5,
                     raise_if_not_found=False,
                     settle_time=0.2,
                 ):
+                    return not next_ui_open()
+            else:
+                kind, target = find_target()
+                if target is not None:
+                    x, y = target.center()
+                    tolerance = max(1, self.width * 0.004)
+                    if (
+                        last_target is not None
+                        and last_target[0] == kind
+                        and abs(x - last_target[1]) <= tolerance
+                        and abs(y - last_target[2]) <= tolerance
+                    ):
+                        stalled_steps += 1
+                    else:
+                        stalled_steps = 0
+                    if stalled_steps < self.NPC_STALLED_STEPS:
+                        direction, _ = self._calc_walk_direction(
+                            target, last_direction, 0.05, 0.10 if kind == "door" else 0.07, False
+                        )
+                        self.send_key_down(direction)
+                        try:
+                            self.sleep(self.NPC_APPROACH_STEP_SECONDS)
+                        finally:
+                            self.send_key_up(direction)
+                        self.next_frame()
+                        last_target = (kind, x, y)
+                        last_direction = direction
+                        continue
+
+            # 丢标、卡住或 F 未打开对话：先停，再决定是否转镜头。
+            if not allow_sweep or sweeps >= self.NPC_MAX_SWEEPS:
+                return False
+            sweeps += 1
+            self.log_info("浮游小姐寻路未推进，停下环视")
+            for _ in range(self.NPC_LOOK_STEPS):
+                self.executor.check_enabled(check_pause=False)
+                self.move_mouse_relative(self._scaled_dx(self.NPC_LOOK_TURN_X), 0)
+                self.sleep(self.NPC_LOOK_SETTLE)
+                self.next_frame()
+                if next_ui_open():
+                    return False
+                if dialog_open():
                     return True
+                if self.find_interac() or find_target()[1] is not None:
+                    break
+            else:
+                return False
+
+            last_target = None
+            last_direction = None
+            stalled_steps = 0
         return False
 
     def _verify_next_station(self, station: int) -> bool:
