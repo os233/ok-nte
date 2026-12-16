@@ -76,6 +76,7 @@ TELEPORT_BTN_BOX = (0.700, 0.830, 0.995, 0.945)
 PREP_GOAL_BOX = (0.330, 0.150, 0.500, 0.230)
 STATION_TITLE_BOX = (0.030, 0.248, 0.255, 0.300)
 WAVE_BOX = (0.030, 0.295, 0.255, 0.375)
+WAVE_NUMBER_BOX = (0.132, 0.290, 0.205, 0.335)  # 波次数字，不含下方挑战目标
 TIMER_BOX = (0.420, 0.105, 0.580, 0.190)
 BUFF_POPUP_BOX = (0.380, 0.790, 0.620, 0.880)
 NPC_SEEK_BOX = (0.060, 0.100, 0.940, 0.830)
@@ -221,9 +222,10 @@ def parse_wave_text(text):
     match = RE_WAVE.search(text)
     if match:
         try:
-            return int(match.group(1)), int(match.group(2))
+            done, total = int(match.group(1)), int(match.group(2))
         except ValueError:
             return None
+        return (done, total) if 0 <= done <= total and total > 0 else None
     if "波次" not in text:
         return None
     digits = re.sub(r"\D", "", text.replace("怪物波次", ""))
@@ -236,7 +238,7 @@ def parse_wave_text(text):
         return None
     if done > total:
         done = int(digits[0])
-    if done > total:
+    if total <= 0 or done > total:
         return None
     return done, total
 
@@ -1646,7 +1648,7 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
                     seen_lines.append(line)
                     self.info_set("当前半场", line)
                     self.log_info(f"进入半场: {line}")
-                wave = self.read_wave()
+                wave, invalid_wave = self._read_wave_sample()
                 if wave is not None:
                     self.info_set("怪物波次", f"{wave[0]}/{wave[1]}")
                 if self.in_combat():
@@ -1676,6 +1678,12 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
                         # 防止转场残留的上行满波次被当作下行已打完。
                         awaiting_lower_combat = True
                     self.sleep(1)
+                    continue
+                if invalid_wave:
+                    # 非法读数不代表还有怪。停下重采，别误入开战寻路。
+                    idle_checks = 0
+                    self.sleep(0.5)
+                    self.next_frame()
                     continue
                 if wave is not None and wave[0] > 0 and (key := self.find_enemy_direction()):
                     idle_checks = 0
@@ -1766,17 +1774,29 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
     def walk_to_trigger(self) -> bool:
         """走向波次触发点: 优先追踪青色导航标记, 无标记时重居中后直走。
 
-        遇敌、恢复导航、回路线图或出现 NPC 对话时交回站点循环。
+        遇敌、恢复导航、满波次或波次读数异常时交回站点循环。
         """
+        wave_timer = None
+        wave_stop = False
+
+        def wave_needs_recheck():
+            nonlocal wave_timer, wave_stop
+            if not wave_stop and (wave_timer is None or wave_timer.expired()):
+                wave_timer = self.clock.timer(timeout=0.7)
+                wave, invalid = self._read_wave_sample()
+                wave_stop = invalid or (wave is not None and wave[0] == wave[1] > 0)
+            return wave_stop
+
         def should_stop():
             return (
                 self.in_combat()
                 or self.is_route_panel_open()
                 or self.find_enemy_direction() is not None
+                or wave_needs_recheck()
             )
 
         for attempt in range(self.TRIGGER_SWEEP_ATTEMPTS):
-            if self.in_combat() or self.is_route_panel_open():
+            if self.in_combat() or self.is_route_panel_open() or wave_needs_recheck():
                 return True
             if self.read_npc_dialog()[0] is not None:
                 return True
@@ -1792,6 +1812,8 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
                     return True
             else:
                 self.middle_click(after_sleep=0.2)
+                if wave_needs_recheck():
+                    return True
                 self.send_key_down("w")
                 try:
                     self.send_key("lshift")
@@ -2152,18 +2174,23 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
             return None
         return parse_station_line_text(text)
 
-    def read_wave(self):
-        """识别波次计数 (N/M), 返回 (n, m) 或 None。
-
-        斜杠常被 OCR 误读成 1/7 等数字 (实测 2/2 → 212), 读不出斜杠时按
-        "末位是总波数 M, 其余是已完成 N" 兜底解析; 假设 M 为个位数。
-        """
-        # 不用 match 预过滤: 斜杠被误读成数字时 (2/2 -> 212) match 会把
-        # 整条结果滤空, 兜底解析就拿不到原始文本了
+    def _read_wave_sample(self):
+        """返回 (波次, 非法分数待重读)，区别于界面还没显示波次。"""
         boxes = self.ocr(
             box=self.box_of_screen(*WAVE_BOX, name="wave_counter"),
         )
-        return parse_wave_text("".join(b.name for b in boxes))
+        text = "".join(b.name for b in boxes)
+        wave = parse_wave_text(text)
+        if wave is not None or RE_WAVE.search(text.replace(" ", "")) is None:
+            return wave, False
+        # 如 12/2：缩小到纯数字区域再识别，不猜测或截断已完成波数。
+        digits = self.ocr(box=self.box_of_screen(*WAVE_NUMBER_BOX, name="wave_number"))
+        wave = parse_wave_text("".join(b.name for b in digits))
+        return wave, wave is None
+
+    def read_wave(self):
+        """识别波次计数 (N/M), 返回 (n, m) 或 None。"""
+        return self._read_wave_sample()[0]
 
     def handle_confirm_dialog(self) -> bool:
         """点[确认]覆盖成绩继续挑战; 点击无效时用 ESC 菜单重置输入。"""
