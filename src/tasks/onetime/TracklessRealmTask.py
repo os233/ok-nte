@@ -165,6 +165,25 @@ def _enemy_templates(height):
     return tuple(cv.resize(skull, (s, s), interpolation=cv.INTER_AREA) for s in sizes)
 
 
+@cache
+def _station_door_detail_templates(height):
+    source = get_path_relative_to_exe(
+        "assets", "templates", f"{Labels.trackless_station_door_left.value}_1920x1080_206_499.png"
+    )
+    image = cv.imread(source)
+    if image is None:
+        return ()
+    h, w = image.shape[:2]
+    return tuple(
+        cv.resize(
+            image,
+            (max(1, round(w * scale * height / 1080)), max(1, round(h * scale * height / 1080))),
+            interpolation=cv.INTER_AREA,
+        )
+        for scale in (0.85, 0.92, 1.0)
+    )
+
+
 def enemy_direction(frame) -> str | None:
     """按最可信的屏外骷髅位置选择短步方向。"""
     height, width = frame.shape[:2]
@@ -1674,24 +1693,29 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
         )
 
     def find_station_door(self):
-        """站台「下一站」门标记 (青色拱门 + 星芒), 远处也能看到。
-
-        walk_to_box 靠 A/D 横移 + W/S 走位对齐, 不转视角, 因此跟随该标记
-        不会抢前台; 名字标牌要 15m 内才渲染, 远距离只能靠它定位浮游小姐。
-        """
-        door = self.find_one(
-            Labels.trackless_station_door,
-            box=self.box_of_screen(*DOOR_SCAN_BOX, name="station_door"),
-            threshold=0.72,
-        )
+        """识别下一站青色拱门；名字牌还不可见时也能导航。"""
+        door_box = self.box_of_screen(*DOOR_SCAN_BOX, name="station_door")
+        door = self.find_one(Labels.trackless_station_door, box=door_box, threshold=0.72)
         if door is not None:
             return door
-        # 左侧实机画面里，旧样本带的环境背景会拉低匹配分数。
-        return self.find_one(
+        door = self.find_one(
             Labels.trackless_station_door_left,
             box=self.box_of_screen(*LEFT_DOOR_SCAN_BOX, name="station_door_left"),
             threshold=0.78,
         )
+        if door is not None:
+            return door
+        # 紧裁片的较小尺寸也用于中间和右侧，不降低原模板阈值。
+        for template in _station_door_detail_templates(self.height):
+            door = self.find_one(
+                Labels.trackless_station_door_left,
+                box=door_box,
+                template=template,
+                threshold=0.76,
+            )
+            if door is not None:
+                return door
+        return None
 
     def find_nav_marker(self):
         """站内波次触发点的青色圆环导航标记。"""
@@ -1834,6 +1858,8 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
                         stalled_steps = 0
                     if stalled_steps < self.NPC_STALLED_STEPS:
                         if kind == "door":
+                            if last_target is None or last_target[0] != kind:
+                                self.log_info(f"识别到下一站门标，开始跟踪 ({x:.0f}, {y:.0f})")
                             self._track_station_door(
                                 lambda: next_ui_open() or self.find_interac() or dialog_open()
                             )
