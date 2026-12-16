@@ -2031,11 +2031,7 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
             return False
         self._confirm_dialog_stuck += 1
         confirm_box = self.box_of_screen(*RECORD_CONFIRM_OK_BOX, name="record_confirm_ok")
-        ok = self.find_one(
-            Labels.trackless_record_confirm,
-            box=confirm_box,
-            threshold=0.84,
-        )
+        ok = self.find_confirm(confirm_box)
         if ok is None:
             found_ok = self.ocr(
                 box=confirm_box,
