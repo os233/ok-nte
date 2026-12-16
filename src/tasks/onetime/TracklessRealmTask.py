@@ -117,12 +117,10 @@ STAR_EDGE_MARGIN = 60
 
 # ── 编队界面 (1920x1080 基准标定) ──
 CHAR_UI_MARK_BOX = (0.02, 0.11, 0.30, 0.18)  # 角色列表/预设编队 页签
-PRESET_LABEL_BOX = (0.015, 0.195, 0.160, 0.870)  # 左侧预设列表 "队伍N" 标题列
 PRESET_LIST_SCROLL_POS = (0.16, 0.50)
-PRESET_LABEL_TO_AVATAR_Y = 88  # "队伍N" 标题中心 -> 同行头像中心 (1080p 像素偏移)
-PRESET_AVATAR_Y_MIN = 240  # 头像中心在视口内完整可见的安全下界 (1080p)
-PRESET_AVATAR_Y_MAX = 865  # 头像中心在视口内完整可见的安全上界 (1080p)
-PRESET_SCROLL_MAX_STEPS = 6
+PRESET_SCROLL_TOP_RETRIES = 3
+# 1920x1080：滚动条滑块紧贴顶部时，灰色竖条贯穿这块区域；不读队名。
+PRESET_SCROLL_TOP_BOX = (596, 222, 612, 249)
 PRESET_AVATAR_X = (110, 245, 377, 514)
 PRESET_AVATAR_Y = {1: 309, 2: 493, 3: 676, 4: 855}
 FORMATION_ROW_HIT = {"上行线": (860, 610), "下行线": (860, 790)}
@@ -139,20 +137,6 @@ RE_WAVE = re.compile(r"(\d{1,2})\s*/\s*(\d{1,2})")
 # 赛季换名 (霜寒 -> 云巢), OCR 还可能错字 (云巢 -> 云集); 只认 "xx环线" 结构
 RE_ROUTE_NAME = re.compile(r"[\u4e00-\u9fa5]{2,6}环线")
 RE_STAR_TOTAL = re.compile(r"(\d{1,2})\s*/\s*(\d{1,2})")
-RE_PRESET_TEAM = re.compile(r"队伍\s*(\d+)")
-
-
-def parse_preset_team_number(text):
-    """从预设编队标题 OCR 文本提取队号 (如 '队伍2' -> 2), 无关文本返回 None。"""
-    if not text:
-        return None
-    match = RE_PRESET_TEAM.search(text.replace(" ", ""))
-    if not match:
-        return None
-    try:
-        return int(match.group(1))
-    except ValueError:
-        return None
 
 
 @cache
@@ -536,8 +520,8 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
             "开启「从最低未满星站开始」时，忽略起始站序，从第一个未满三星的站点开始。"
             "关闭时从指定站序开始（1 为始发站）。「连打站数」不会超过路线剩余站数。\n\n"
             "3. 准备限时环线队伍\n"
-            "在游戏的「预设编队」中先存好上下行两队，并在任务设置里选好编号。"
-            "脚本只在本次任务的第一站套用并核验预设；后续站不打开编队页，"
+            "在游戏的「预设编队」中先存好上下行两队，并在任务设置里按列表从上到下选第 1–4 项。"
+            "预设可以改名，不影响选队。脚本只在本次任务的第一站套用并核验预设；后续站不打开编队页，"
             "上下行各 4 个角色都确认齐全后直接开始。有空位或无法确认时会提示并停止。\n\n"
             "4. 清站与奖励\n"
             "清站后，已有交互提示就直接交互；否则先做一轮后台转向搜索，"
@@ -588,8 +572,8 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
                 self.CONF_AUTO_START: "打开时忽略起始站序, 从最低未满星站开始打",
                 self.CONF_START_STATION: "关闭自动选站时从第几站开始 (1 = 始发站)",
                 self.CONF_STATION_COUNT: "从起始站开始连续挑战的站数 (12 = 打到最后一站)",
-                self.CONF_UPPER_TEAM: "上行线套用的预设队伍编号 (1-4)",
-                self.CONF_LOWER_TEAM: "下行线套用的预设队伍编号 (1-4)",
+                self.CONF_UPPER_TEAM: "上行线套用的预设队伍（列表从上到下第 1–4 项）",
+                self.CONF_LOWER_TEAM: "下行线套用的预设队伍（列表从上到下第 1–4 项）",
                 self.CONF_CLAIM_REWARD: ("打开后满星时在路线图自动打开累计奖励面板并逐项领取"),
             }
         )
@@ -1245,11 +1229,11 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
                 return True
         return self.is_prep_open()
 
-    def _avatar_crop(self, center_x, center_y):
+    def _avatar_crop(self, center_x, center_y, radius=AVATAR_CROP_RADIUS):
         frame = self.frame
         cx = round(center_x * self.width / 1920)
         cy = round(center_y * self.height / 1080)
-        radius = max(16, round(AVATAR_CROP_RADIUS * self.width / 1920))
+        radius = max(16, round(radius * self.width / 1920))
         return frame[max(0, cy - radius) : cy + radius, max(0, cx - radius) : cx + radius]
 
     def read_preset_avatar_hists(self, team: int, avatar_y: float | None = None):
@@ -1311,39 +1295,42 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
         preset_y = PRESET_AVATAR_Y[team] if avatar_y is None else avatar_y
         return self._read_formation_without_hover(compare, line, preset_y)
 
-    def scan_preset_team_rows(self) -> dict[int, float]:
-        """OCR 左侧预设编队标题, 返回当前可见各队头像中心在 1080p 坐标系下的 Y。"""
-        boxes = self.ocr(box=self.box_of_screen(*PRESET_LABEL_BOX, name="preset_labels"))
-        scale = 1080.0 / self.height
-        rows: dict[int, float] = {}
-        for box in boxes:
-            team = parse_preset_team_number(getattr(box, "name", ""))
-            if team is None or team in rows:
-                continue
-            center_y_1080 = (box.y + box.height / 2) * scale
-            rows[team] = center_y_1080 + PRESET_LABEL_TO_AVATAR_Y
-        return rows
-
-    @staticmethod
-    def _preset_scroll_delta(team: int, rows: dict[int, float]) -> int:
-        if team in rows:
-            return 3 if rows[team] < PRESET_AVATAR_Y_MIN else -3
-        if not rows:
-            return 10
-        return 5 if team < min(rows) else -5
+    def _preset_list_at_top(self) -> bool:
+        frame = self.frame
+        if frame is None:
+            return False
+        height, width = frame.shape[:2]
+        x1, y1, x2, y2 = PRESET_SCROLL_TOP_BOX
+        strip = frame[
+            round(y1 * height / 1080):round(y2 * height / 1080),
+            round(x1 * width / 1920):round(x2 * width / 1920),
+            :3,
+        ]
+        if not strip.size:
+            return False
+        low = strip.min(axis=2)
+        neutral = (low >= 145) & (strip.max(axis=2) - low <= 15)
+        # 多列几乎从头到底都是亮灰才算滑块，排除零星高光。
+        return bool((neutral.mean(axis=0) >= 0.9).mean() >= 0.28)
 
     def ensure_preset_row_visible(self, team: int) -> float | None:
-        """定位预设队伍 `team` 的真实头像 Y (1080p); 列表偏移或被裁切时滚动校准。"""
-        for step in range(PRESET_SCROLL_MAX_STEPS + 1):
-            rows = self.scan_preset_team_rows()
-            avatar_y = rows.get(team)
-            if avatar_y is not None and PRESET_AVATAR_Y_MIN <= avatar_y <= PRESET_AVATAR_Y_MAX:
-                return avatar_y
-            if step == PRESET_SCROLL_MAX_STEPS:
-                break
-            scroll_delta = self._preset_scroll_delta(team, rows)
-            self.scroll_relative(*PRESET_LIST_SCROLL_POS, scroll_delta)
-            self.sleep(0.45)
+        """确认列表在顶部后按从上到下的槽位选队；自定义队名不参与定位。"""
+        y = PRESET_AVATAR_Y.get(team)
+        if y is None:
+            return None
+        for attempt in range(PRESET_SCROLL_TOP_RETRIES + 1):
+            self.next_frame()
+            if self._preset_list_at_top():
+                if all(
+                    formation_slot_has_avatar(self._avatar_crop(x, y, FORMATION_SLOT_RADIUS))
+                    for x in PRESET_AVATAR_X
+                ):
+                    return y
+                # 可能刚切换半场，给预设头像一帧稳定的时间。
+            elif attempt < PRESET_SCROLL_TOP_RETRIES:
+                self.scroll_relative(*PRESET_LIST_SCROLL_POS, 10)
+            if attempt < PRESET_SCROLL_TOP_RETRIES:
+                self.sleep(0.45)
         return None
 
     def apply_preset_line(self, line: str, team: int) -> bool:
@@ -1351,21 +1338,24 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
 
         进界面时点编队头像会把该位角色摘下, 只有再套用预设才能回填; 因此这里
         不做「已匹配就跳过」, 保证退出编辑界面时四个位置都是预设角色。
-        预设列表可能存在滚动偏移, 必须按 OCR 定位目标队伍行, 禁止盲点固定 Y。
+        预设队伍按列表顶部的槽位选取，不依赖显示名称。
         """
-        avatar_y_1080 = self.ensure_preset_row_visible(team)
-        if avatar_y_1080 is None:
-            self.log_error(f"{line} 未在预设编队列表中定位到队伍{team}", notify=True)
-            return False
         hit_x = round(FORMATION_ROW_HIT[line][0] * self.width / 1920)
         hit_y = round(FORMATION_ROW_HIT[line][1] * self.height / 1080)
         avatar_x = round(PRESET_AVATAR_X[0] * self.width / 1920)
-        avatar_y = round(avatar_y_1080 * self.height / 1080)
         matched = False
         scores = []
         for attempt in range(self.PRESET_VERIFY_RETRIES):
             self.log_info(f"{line} 套用预设队伍{team} (第{attempt + 1}次)")
             self.operate_click(hit_x, hit_y, after_sleep=0.7)
+            avatar_y_1080 = self.ensure_preset_row_visible(team)
+            if avatar_y_1080 is None:
+                self.log_error(
+                    f"{line} 无法确认预设编队第{team}项：请检查列表是否回到顶部、队伍是否存满 4 人",
+                    notify=True,
+                )
+                return False
+            avatar_y = round(avatar_y_1080 * self.height / 1080)
             self.operate_click(avatar_x, avatar_y, after_sleep=1.4)
             matched, scores = self.verify_formation(line, team, avatar_y=avatar_y_1080)
             if not matched:
