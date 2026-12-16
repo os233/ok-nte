@@ -665,7 +665,11 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
             if self.read_wave() is None and not self.read_station_line():
                 return True
             self.send_key("esc", after_sleep=1.5)
-            btn = self.ocr_text_box(re.compile(r"退\s*出"), ESC_QUIT_BOX)
+            exits = self.ocr(
+                box=self.box_of_screen(*ESC_QUIT_BOX, name="esc_quit"),
+                match=re.compile(r"退\s*出"),
+            )
+            btn = exits[0] if exits else None
             if btn is not None:
                 # 菜单项的可点区域是文字上方的圆形图标, 点文字无效
                 icon = self.box_of_screen(
@@ -676,9 +680,14 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
                     name="esc_quit_icon",
                 )
                 self.operate_click(icon, after_sleep=1.5)
-                ok = self.find_confirm(self.box_of_screen(*CONFIRM_OK_BOX, name="confirm_ok"))
+                confirm_box = self.box_of_screen(*CONFIRM_OK_BOX, name="confirm_ok")
+                ok = self.find_confirm(confirm_box)
                 if ok is None:
-                    ok = self.ocr_text_box(re.compile(r"确\s*认"), CONFIRM_OK_BOX)
+                    confirms = self.ocr(
+                        box=confirm_box,
+                        match=re.compile(r"确\s*认"),
+                    )
+                    ok = confirms[0] if confirms else None
                 if ok is not None:
                     self.operate_click(ok, after_sleep=2.5)
             if all(self.read_wave() is None and not self.read_station_line() for _ in range(3)):
