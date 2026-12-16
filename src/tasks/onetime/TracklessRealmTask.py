@@ -17,6 +17,7 @@ from functools import cache
 from sys import exception
 
 import cv2 as cv
+import numpy as np
 from ok import Box, TaskDisabledException, get_path_relative_to_exe
 
 from src.char.core.CharFactory import get_char_implementation_class
@@ -127,6 +128,7 @@ FORMATION_ROW_HIT = {"上行线": (860, 610), "下行线": (860, 790)}
 FORMATION_AVATAR_X = (967, 1102, 1243, 1378)
 FORMATION_AVATAR_Y = {"上行线": 623, "下行线": 798}
 AVATAR_CROP_RADIUS = 44
+FORMATION_SLOT_RADIUS = 62
 AVATAR_MATCH_THRESHOLD = 0.88
 CHAR_UI_CLOSE = (0.958, 0.055)
 
@@ -377,6 +379,28 @@ def count_gold_pixels(patch, scale_factor: float = 1.0):
     return int(round((mask.sum() / 255) * scale_factor))
 
 
+@cache
+def _formation_avatar_rim_masks():
+    radius = FORMATION_SLOT_RADIUS
+    y, x = np.ogrid[-radius:radius, -radius:radius]
+    squared_radius = x * x + y * y
+    rim = (49**2 <= squared_radius) & (squared_radius <= 58**2)
+    return tuple(rim & arc for arc in (x < -18, x > 18, y < -18))
+
+
+def formation_slot_has_avatar(image) -> bool:
+    """验证准备页槽位是否有头像，不比较角色身份。"""
+    if image is None or image.size == 0:
+        return False
+    size = FORMATION_SLOT_RADIUS * 2
+    if image.shape[:2] != (size, size):
+        image = cv.resize(image, (size, size), interpolation=cv.INTER_LINEAR)
+    hsv = cv.cvtColor(image[:, :, :3], cv.COLOR_BGR2HSV)
+    saturated = (hsv[:, :, 1] >= 100) & (hsv[:, :, 2] >= 140)
+    # 有角色的彩色头像描边分布在多个弧段；空位的灰色加号不会通过。
+    return all(saturated[arc].mean() >= 0.25 for arc in _formation_avatar_rim_masks())
+
+
 def avatar_histogram(image):
     """头像的 HSV 二维直方图 (色相 x 饱和度), 已归一化。"""
     if image is None or image.size == 0:
@@ -464,7 +488,6 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
     CONF_STATION_COUNT = "连打站数"
     CONF_UPPER_TEAM = "上行线预设队伍"
     CONF_LOWER_TEAM = "下行线预设队伍"
-    CONF_REAPPLY_PRESET = "每站重新套用预设编队"
     CONF_CLAIM_REWARD = "满星后自动领取奖励"
 
     TRIGGER_WALK_TIMEOUT = 12
@@ -489,9 +512,9 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
     PRESET_VERIFY_RETRIES = 2
     CLAIM_SCROLL_MAX = 20
     CLAIM_IDLE_SCROLLS = 3
-    # 准备页刚打开时编队头像可能还在淡入, 连续多次一致才沿用缓存。
-    CACHED_FORMATION_CHECKS = 3
-    CACHED_FORMATION_SETTLE = 0.6
+    # 准备页刚打开时头像可能仍在淡入，有限次刷新画面后再报空位。
+    FORMATION_CHECKS = 3
+    FORMATION_SETTLE = 0.6
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -513,10 +536,9 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
             "开始挑战 → 自动战斗 → 下一站继续套用同一预设\n\n"
             "「从最低未满星站开始」打开时忽略起始站序, 从三颗星未满的第一站开始; "
             "连打站数表示从该站起连续挑战多少站。\n"
-            "预设队伍在准备页点编队头像 → 预设编队页签里选用, 任务会用头像颜色直方图"
-            "核验右侧编队与预设是否一致。默认沿用上一层编队: 首次或不一致时才进"
-            "编队界面, 之后各站直接在准备页核对缓存头像后开打; 勾选「每站重新套用"
-            "预设编队」则每站都重新点选。\n"
+            "限时环线只在本次任务的首站套用预设队伍并核验。"
+            "后续站沿用游戏当前编队，不打开编队界面；若上下行有空位或无法确认齐全，"
+            "会提示并停止，不会直接开打。\n"
             "「满星后自动领取奖励」打开时, 路线图出现满星奖励入口后会自动打开"
             "累计奖励面板并逐项领取。\n"
             "限时环线每 14 天重置并更换环线名 (如云巢环线), 需先通关全日路线解锁。"
@@ -529,7 +551,6 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
                 self.CONF_STATION_COUNT: 12,
                 self.CONF_UPPER_TEAM: 2,
                 self.CONF_LOWER_TEAM: 4,
-                self.CONF_REAPPLY_PRESET: False,
                 self.CONF_CLAIM_REWARD: False,
             }
         )
@@ -556,7 +577,6 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
                     "min": 1,
                     "max": 4,
                 },
-                self.CONF_REAPPLY_PRESET: {},
                 self.CONF_CLAIM_REWARD: {},
             }
         )
@@ -568,10 +588,6 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
                 self.CONF_STATION_COUNT: "从起始站开始连续挑战的站数 (12 = 打到最后一站)",
                 self.CONF_UPPER_TEAM: "上行线套用的预设队伍编号 (1-4)",
                 self.CONF_LOWER_TEAM: "下行线套用的预设队伍编号 (1-4)",
-                self.CONF_REAPPLY_PRESET: (
-                    "关闭 (默认) 时沿用上一层编队, 只在首次/不一致时进编队界面; "
-                    "打开则每站都重新套用预设"
-                ),
                 self.CONF_CLAIM_REWARD: ("打开后满星时在路线图自动打开累计奖励面板并逐项领取"),
             }
         )
@@ -583,7 +599,6 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
         self.start_rounds()
         self._reset_combat_state()
         self._confirm_dialog_stuck = 0
-        self._preset_refs = {}
         self._preset_baselines = {}
         self._migrate_route_config()
         try:
@@ -1318,14 +1333,6 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
             self.log_error(f"{line} 套用预设队伍{team}后头像核验不一致: {scores}", notify=True)
         return matched
 
-    def _preset_reference(self, line: str, team: int):
-        return getattr(self, "_preset_refs", {}).get((line, team))
-
-    def _remember_preset_reference(self, line: str, team: int) -> None:
-        if not hasattr(self, "_preset_refs"):
-            self._preset_refs = {}
-        self._preset_refs[(line, team)] = self.read_formation_avatar_hists(line)
-
     def _preset_baseline(self, line: str, team: int):
         return getattr(self, "_preset_baselines", {}).get((line, team))
 
@@ -1338,23 +1345,6 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
             team, avatar_y=avatar_y
         )
 
-    def verify_formation_with_reference(self, line: str, team: int):
-        """准备页直接比对已缓存的预设头像, 命中时不必进编队界面 (避免摘角色)。"""
-        reference = self._preset_reference(line, team)
-        if reference is None:
-            return False, []
-        return compare_avatar_series(reference, self.read_formation_avatar_hists(line))
-
-    def verify_cached_line(self, line: str, team: int):
-        """连续比对缓存编队, 单次不一致不足以判定准备页编队已变化。"""
-        matched, scores = False, []
-        for _ in range(self.CACHED_FORMATION_CHECKS):
-            matched, scores = self.verify_formation_with_reference(line, team)
-            if matched:
-                return True, scores
-            self.sleep(self.CACHED_FORMATION_SETTLE)
-        return False, scores
-
     def verify_persisted_line(self, line: str, team: int) -> bool:
         """关掉编队界面后以准备页真实编队对照预设基准, 并刷新沿用缓存。"""
         baseline = self._preset_baseline(line, team)
@@ -1362,38 +1352,54 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
             self.log_error(f"{line} 缺少预设队伍{team}的头像基准", notify=True)
             return False
         matched, scores = False, []
-        for _ in range(self.CACHED_FORMATION_CHECKS):
+        for _ in range(self.FORMATION_CHECKS):
             matched, scores = compare_avatar_series(
                 baseline, self.read_formation_avatar_hists(line)
             )
             if matched:
                 break
-            self.sleep(self.CACHED_FORMATION_SETTLE)
+            self.sleep(self.FORMATION_SETTLE)
         if not matched:
             self.log_error(f"{line} 准备页编队与预设队伍{team}不一致: {scores}", notify=True)
             return False
-        self._remember_preset_reference(line, team)
         return True
 
-    def ensure_preset_formation(self) -> bool:
-        """限时环线开打前: 上行/下行分别套用配置的预设队伍并核验头像。
+    def verify_followup_formation(self, station: int) -> bool:
+        """后续站只读准备页。两行四个槽位都能确认有头像才允许开打。"""
+        missing = None
+        for attempt in range(self.FORMATION_CHECKS):
+            self.next_frame()
+            missing = None
+            if self.is_prep_open() and (frame := self.frame) is not None:
+                height, width = frame.shape[:2]
+                radius = max(1, round(FORMATION_SLOT_RADIUS * width / 1920))
+                missing = []
+                for line, y in FORMATION_AVATAR_Y.items():
+                    cy = round(y * height / 1080)
+                    for slot, x in enumerate(FORMATION_AVATAR_X, start=1):
+                        cx = round(x * width / 1920)
+                        crop = frame[cy-radius:cy+radius, cx-radius:cx+radius]
+                        if not formation_slot_has_avatar(crop):
+                            missing.append(f"{line}第{slot}位")
+                if not missing:
+                    self.log_info(f"第{station}站上下行队伍齐全，直接开始挑战")
+                    return True
+            if attempt + 1 < self.FORMATION_CHECKS:
+                self.sleep(self.FORMATION_SETTLE)
 
-        编队与缓存一致时直接放行 (游戏会记住编队), 只有连续多次不一致才进编队
-        界面重选, 避免每次开打都点一次头像把角色摘掉。套用后还要在准备页复验
-        游戏实际保存的编队, 通过后才刷新缓存。
-        """
+        if missing:
+            self.log_error(
+                f"第{station}站编队有空位或无法确认：{'、'.join(missing)}。请补齐后再挑战。",
+                notify=True,
+            )
+        else:
+            self.log_error(f"第{station}站无法确认准备页编队，未开始挑战", notify=True)
+        return False
+
+    def ensure_preset_formation(self) -> bool:
+        """限时环线首站套用预设，并在关闭编队界面后核验。"""
         upper = max(1, min(4, int(self.config.get(self.CONF_UPPER_TEAM, 2) or 2)))
         lower = max(1, min(4, int(self.config.get(self.CONF_LOWER_TEAM, 4) or 4)))
-        reapply = bool(self.config.get(self.CONF_REAPPLY_PRESET, False))
-        if not reapply:
-            upper_ok, upper_scores = self.verify_cached_line("上行线", upper)
-            lower_ok, lower_scores = self.verify_cached_line("下行线", lower)
-            if upper_ok and lower_ok:
-                self.log_info(
-                    f"沿用上一层编队 (上行{upper}/下行{lower}, "
-                    f"头像相似度 {upper_scores} / {lower_scores}), 不再打开编队界面"
-                )
-                return True
         if not self.open_character_ui():
             self.log_error("无法打开角色编队界面, 跳过预设编队", notify=True)
             return False
@@ -1430,7 +1436,7 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
                     notify=True,
                 )
                 raise RoundAbort("station ticket")
-        self.start_station(station, route)
+        self.start_station(station, route, first=first)
         self.fight_station()
 
     def _reset_combat_state(self, clear_chars: bool = True):
@@ -1461,16 +1467,20 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
                 return True
         return False
 
-    def start_station(self, station: int, route: str = ROUTE_SPECIAL):
-        """套用预设编队后点击开始挑战, 等待载入 (处理重打覆盖成绩弹窗)。"""
+    def start_station(self, station: int, route: str = ROUTE_SPECIAL, *, first: bool = True):
+        """首站套队、后续站确认队伍齐全后，点击开始挑战并等待载入。"""
         manager = CustomCharManager()
         characters = manager.get_all_characters()
         has_features = any(char["feature_ids"] for char in characters.values())
         if not has_features and not self._has_usable_fixed_slot(manager, characters):
             self._abort_unknown_team()
-        if route == ROUTE_SPECIAL and not self.ensure_preset_formation():
-            self.log_error("预设编队核验未通过, 停止本次挑战", notify=True)
-            raise RoundAbort("preset formation")
+        if route == ROUTE_SPECIAL:
+            if first:
+                if not self.ensure_preset_formation():
+                    self.log_error("预设编队核验未通过, 停止本次挑战", notify=True)
+                    raise RoundAbort("preset formation")
+            elif not self.verify_followup_formation(station):
+                raise RoundAbort("formation slots not ready")
         if not self.click_start_challenge():
             self.log_error(MSG_NO_CONFIG, notify=True)
             raise RoundAbort("start challenge")
