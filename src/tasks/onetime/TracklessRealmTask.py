@@ -13,6 +13,7 @@ docs/zh-CN/development/trackless-realm-notes.md):
 """
 
 import re
+from time import sleep as sleep_input
 from functools import cache
 from sys import exception
 
@@ -1599,12 +1600,31 @@ class TracklessRealmTask(NTEOneTimeTask, BaseCombatTask):
             interaction.send_key_up(key)
         return True
 
+    def _middle_click_background(self, down_time=0.02) -> bool:
+        """仅供轨外之境回中：给游戏窗口发中键消息，不激活窗口或移动鼠标。"""
+        import win32api
+        import win32con
+
+        interaction = self.executor.interaction
+        with interaction._input_lock:
+            x = round(interaction.capture.width * 0.5)
+            y = round(interaction.capture.height * 0.5)
+            pos = win32api.MAKELONG(x, y)
+            hwnd = interaction.hwnd
+            if not interaction.post(win32con.WM_MBUTTONDOWN, win32con.MK_MBUTTON, pos, hwnd=hwnd):
+                return False
+            try:
+                sleep_input(down_time)
+            finally:
+                released = interaction.post(win32con.WM_MBUTTONUP, 0, pos, hwnd=hwnd)
+            return released
+
     def middle_click(self, *args, **kwargs):
         # 常规回中（包括 MovementMixin 的恢复路径）不用会移动真实鼠标的 click。
         if args or kwargs.keys() - {"after_sleep"}:
             return super().middle_click(*args, **kwargs)
         self.executor.reset_scene()
-        posted = self.executor.interaction.middle_click_background()
+        posted = self._middle_click_background()
         if posted and (after_sleep := kwargs.get("after_sleep", 0)) > 0:
             self.sleep(after_sleep)
         return posted
